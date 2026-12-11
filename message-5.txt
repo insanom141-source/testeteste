@@ -1,0 +1,2143 @@
+--========================[ GERENCIADOR DE CICLO DE VIDA (MOBILE / EXPLOIT) ]========================
+local GLOBAL_KEY = "__AimLockProMobile_Runtime"
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+if env[GLOBAL_KEY] and type(env[GLOBAL_KEY].Cleanup) == "function" then
+	pcall(env[GLOBAL_KEY].Cleanup)
+end
+
+local runtimeConnections = {}
+local runtimeGui = nil
+local isDestroyed = false
+
+local function trackConn(conn)
+	if conn then
+		table.insert(runtimeConnections, conn)
+	end
+	return conn
+end
+
+local function safeCloneRef(inst)
+	if type(cloneref) == "function" and inst then
+		local ok, res = pcall(cloneref, inst)
+		if ok and res then
+			return res
+		end
+	end
+	return inst
+end
+
+local RunService = safeCloneRef(game:GetService("RunService"))
+local Players = safeCloneRef(game:GetService("Players"))
+local UserInputService = safeCloneRef(game:GetService("UserInputService"))
+local Lighting = safeCloneRef(game:GetService("Lighting"))
+local Stats = safeCloneRef(game:GetService("Stats"))
+
+local RENDER_STEP_NAME = "CameraLockProMobile_Update"
+
+local function cleanupRuntime()
+	isDestroyed = true
+	pcall(function()
+		RunService:UnbindFromRenderStep(RENDER_STEP_NAME)
+	end)
+	for _, conn in ipairs(runtimeConnections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(runtimeConnections)
+	if runtimeGui then
+		pcall(function()
+			runtimeGui:Destroy()
+		end)
+		runtimeGui = nil
+	end
+end
+
+env[GLOBAL_KEY] = {
+	Cleanup = cleanupRuntime,
+	StartedAt = os.clock(),
+}
+
+cleanupRuntime()
+isDestroyed = false
+
+--========================[ RESOLUÇÃO SEGURA DO PLAYER ]========================
+local player = Players.LocalPlayer
+if not player then
+	local t0 = os.clock()
+	while not Players.LocalPlayer and (os.clock() - t0) < 10 do
+		task.wait(0.05)
+	end
+	player = Players.LocalPlayer
+end
+
+if not player then
+	warn("[AimLock Mobile] Abortado: LocalPlayer não encontrado.")
+	return
+end
+
+--========================[ CONFIGURAÇÃO: AIM / CAMERA ]========================
+local lockMode = "CamLock"
+local autoSwitchOnDeath = false
+
+local maxLockDistance = 2000
+local maxLockConeDeg = 38
+local cameraFocusWeight = 0.78
+local proximityWeight = 0.22
+
+local camSmoothness = 115
+local fastSelfMoveBoost = 1.35
+local closeRangeSmoothCutoff = 18
+local closeRangeMaxSmooth = 0
+local closeRangeSpeedBoost = 1.65
+local minCamToTargetDist = 0.35
+local minSelfToTargetDist = 0
+local camPingAssistWeight = 0.0
+
+local ONLY_PREDICT_INTENSITY = 8
+local deadzoneDegPredict = 0.06
+local maxDegreesPerSecPredict = 2000
+
+local prediction = 0.095
+local pingAssistWeight = 0.25
+local lateralWeight = 1.15
+local sideScreenScale = 1.0
+local sideScreenMinPx = 32
+local sideScreenMaxPx = 110
+local sideWhenStationary = "Right"
+local midBodyOffsetStuds = 0.25
+local verticalWeight = 0.35
+
+local velSmoothing = 68
+local accSmoothing = 36
+local accelWeight = 0.25
+local maxAccelStudsPerSec2 = 260
+local predictSmoothness = 95
+
+local function getCurrentCam()
+	return workspace.CurrentCamera
+end
+
+local initialCam = getCurrentCam()
+local fov = initialCam and initialCam.FieldOfView or 70
+local FOV_STEP = 2
+local FOV_MIN = 70
+local FOV_MAX = 150
+
+--========================[ CONFIGURAÇÃO: BOTÃO MOBILE (SESSÃO) ]========================
+local MOBILE_SIZE_MIN = 48
+local MOBILE_SIZE_MAX = 124
+local MOBILE_SIZE_STEP = 4
+
+local MOBILE_TRANS_MIN = 0.0
+local MOBILE_TRANS_MAX = 0.85
+local MOBILE_TRANS_STEP = 0.05
+local DRAG_THRESHOLD_PX = 10
+
+local function readAttr(name)
+	local ok, val = pcall(function()
+		return player:GetAttribute(name)
+	end)
+	return ok and val or nil
+end
+
+local function writeAttr(name, val)
+	pcall(function()
+		player:SetAttribute(name, val)
+	end)
+end
+
+local savedMode = readAttr("MobileBtnMode")
+local savedSize = readAttr("MobileBtnSize")
+local savedTrans = readAttr("MobileBtnTrans")
+local savedDrag = readAttr("MobileBtnDrag")
+local savedVis = readAttr("MobileBtnVis")
+local savedPosX = readAttr("MobileBtnPosX")
+local savedPosY = readAttr("MobileBtnPosY")
+
+local mobileButtonMode = (savedMode == "Hold" or savedMode == "Toggle") and savedMode or "Hold"
+local mobileButtonSize = (type(savedSize) == "number") and math.clamp(savedSize, MOBILE_SIZE_MIN, MOBILE_SIZE_MAX) or 76
+local mobileButtonTransparency = (type(savedTrans) == "number") and math.clamp(savedTrans, MOBILE_TRANS_MIN, MOBILE_TRANS_MAX) or 0.18
+local mobileButtonDraggable = (type(savedDrag) == "boolean") and savedDrag or true
+local mobileButtonVisible = (type(savedVis) == "boolean") and savedVis or true
+
+local function saveMobileSessionState(posX, posY)
+	writeAttr("MobileBtnMode", mobileButtonMode)
+	writeAttr("MobileBtnSize", mobileButtonSize)
+	writeAttr("MobileBtnTrans", mobileButtonTransparency)
+	writeAttr("MobileBtnDrag", mobileButtonDraggable)
+	writeAttr("MobileBtnVis", mobileButtonVisible)
+	if type(posX) == "number" and type(posY) == "number" then
+		writeAttr("MobileBtnPosX", posX)
+		writeAttr("MobileBtnPosY", posY)
+	end
+end
+
+local MOBILE_SIZES = {
+	{ label = "Pequeno", size = 60 },
+	{ label = "Médio", size = 76 },
+	{ label = "Grande", size = 94 },
+}
+
+local MOBILE_TRANSPARENCIES = {
+	{ label = "10%", value = 0.10 },
+	{ label = "20%", value = 0.20 },
+	{ label = "40%", value = 0.40 },
+	{ label = "60%", value = 0.60 },
+}
+
+--========================[ CONFIGURAÇÃO: EXTERNO & UTILITÁRIOS ]========================
+local DASH_BOOST_URL = "https://raw.githubusercontent.com/PorryDepTrai/exploit/main/DashBoostSolora.lua"
+local DASH_RETRY_COOLDOWN = 1.5
+
+local showStatsHud = false
+local fpsBoostEnabled = false
+local OPTIMIZE_RESCAN_INTERVAL = 4.0
+
+--========================[ ESTADO INTERNO ]========================
+local aiming = false
+local lockTarget = nil
+local lastLocked = nil
+local lockedMode = false
+local fixedTarget = nil
+local statusVisible = true
+local lastPredictedPos = nil
+local lastDotWorldPos = nil
+local lastSideSign = (sideWhenStationary == "Left") and -1 or 1
+
+local filteredVel = Vector3.zero
+local prevRawVel = Vector3.zero
+local filteredAcc = Vector3.zero
+local smoothedPredictPos = nil
+local hasKinematics = false
+
+local activeModalTab = "main" -- "main" | "mobile"
+
+local dashBoostLoaded = false
+local dashBoostLoading = false
+local dashBoostStatus = "OFF"
+local lastDashAttemptClock = 0
+
+local fpsAccumulator = 0
+local fpsFrames = 0
+local currentFps = 60
+local currentPingMs = 0
+local pingTimer = 0
+local optimizeRescanTimer = 0
+
+local savedLightingState = nil
+local savedPostEffects = {}
+local savedAtmosphereClouds = {}
+local savedLights = {}
+local savedPartShadows = {}
+local savedParticles = {}
+local savedTrails = {}
+local savedBeams = {}
+local savedWaterState = nil
+
+--========================[ EXCLUDE LIST ]========================
+local excludeFolder = player:FindFirstChild("ExcludeList")
+if not excludeFolder then
+	excludeFolder = Instance.new("Folder")
+	excludeFolder.Name = "ExcludeList"
+	excludeFolder.Parent = player
+end
+
+local function isExcluded(plr)
+	return plr ~= nil and excludeFolder:FindFirstChild(plr.Name) ~= nil
+end
+
+local function resetKinematics()
+	filteredVel = Vector3.zero
+	prevRawVel = Vector3.zero
+	filteredAcc = Vector3.zero
+	smoothedPredictPos = nil
+	lastDotWorldPos = nil
+	hasKinematics = false
+end
+
+local function addToExclude(plr)
+	if not isExcluded(plr) then
+		local val = Instance.new("BoolValue")
+		val.Name = plr.Name
+		val.Parent = excludeFolder
+	end
+	if lockTarget == plr then
+		lockTarget = nil
+		resetKinematics()
+	end
+	if fixedTarget == plr then
+		fixedTarget = nil
+		lockedMode = false
+	end
+	if lastLocked == plr then
+		lastLocked = nil
+	end
+end
+
+local function removeFromExclude(plr)
+	local b = excludeFolder:FindFirstChild(plr.Name)
+	if b then
+		b:Destroy()
+	end
+end
+
+--========================[ SCRIPT EXTERNO ]========================
+local refreshModalUI = function() end
+local updateStatus = function() end
+local startAimSession = function() end
+local stopAiming = function() end
+
+local function activateDashBoostSolora()
+	if dashBoostLoaded or dashBoostLoading then
+		return
+	end
+
+	local now = os.clock()
+	if (dashBoostStatus == "ERR" or dashBoostStatus == "UNAVAIL") and (now - lastDashAttemptClock) < DASH_RETRY_COOLDOWN then
+		return
+	end
+	lastDashAttemptClock = now
+
+	if type(loadstring) ~= "function" then
+		dashBoostStatus = "UNAVAIL"
+		refreshModalUI()
+		return
+	end
+
+	dashBoostLoading = true
+	dashBoostStatus = "LOADING"
+	refreshModalUI()
+
+	task.spawn(function()
+		local okHttp, source = pcall(function()
+			return game:HttpGet(DASH_BOOST_URL)
+		end)
+
+		if not okHttp or type(source) ~= "string" or source == "" then
+			dashBoostLoading = false
+			dashBoostStatus = "UNAVAIL"
+			refreshModalUI()
+			return
+		end
+
+		local okLoad, fn = pcall(loadstring, source)
+		if not okLoad or type(fn) ~= "function" then
+			dashBoostLoading = false
+			dashBoostStatus = "ERR"
+			refreshModalUI()
+			return
+		end
+
+		local okRun = pcall(fn)
+		dashBoostLoading = false
+		dashBoostStatus = okRun and "ON" or "ERR"
+		dashBoostLoaded = okRun
+		refreshModalUI()
+	end)
+end
+
+--========================[ FPS, PING E OTIMIZAÇÃO ]========================
+local function readPingMs()
+	local ok, pingVal = pcall(function()
+		local net = Stats:FindFirstChild("Network")
+		if net then
+			local item = net:FindFirstChild("ServerStatsItem") and net.ServerStatsItem:FindFirstChild("Data Ping")
+			if item and typeof(item.GetValue) == "function" then
+				return item:GetValue()
+			end
+		end
+		return player:GetNetworkPing() * 1000
+	end)
+	if ok and typeof(pingVal) == "number" and pingVal == pingVal and pingVal >= 0 then
+		return math.clamp(math.floor(pingVal + 0.5), 0, 2000)
+	end
+	return 0
+end
+
+local function getEffectivePredictionTime()
+	local pingSec = (currentPingMs > 0) and (currentPingMs / 1000) or 0
+	if lockMode == "OnlyPredict" then
+		local assist = (pingAssistWeight > 0) and (pingSec * pingAssistWeight) or 0
+		return math.clamp(prediction + assist, 0.03, 0.45)
+	end
+	local camAssist = (camPingAssistWeight > 0) and (pingSec * camPingAssistWeight) or 0
+	return math.clamp(prediction + camAssist, 0.0, 0.35)
+end
+
+local function buildCharacterSet()
+	local charSet = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character then
+			charSet[plr.Character] = true
+		end
+	end
+	return charSet
+end
+
+local function isPartInCharacterSet(part, charSet)
+	local current = part.Parent
+	while current and current ~= workspace do
+		if charSet[current] then
+			return true
+		end
+		current = current.Parent
+	end
+	return false
+end
+
+local function applyOptimizations()
+	if not savedLightingState then
+		savedLightingState = {
+			GlobalShadows = Lighting.GlobalShadows,
+			EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+			EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+		}
+	end
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.EnvironmentSpecularScale = 0
+		Lighting.EnvironmentDiffuseScale = 0
+	end)
+
+	for _, obj in ipairs(Lighting:GetDescendants()) do
+		if obj:IsA("BloomEffect") or obj:IsA("SunRaysEffect") or obj:IsA("DepthOfFieldEffect") or obj:IsA("BlurEffect") or obj:IsA("ColorCorrectionEffect") then
+			if savedPostEffects[obj] == nil then
+				savedPostEffects[obj] = obj.Enabled
+			end
+			obj.Enabled = false
+		elseif obj:IsA("Atmosphere") then
+			if savedAtmosphereClouds[obj] == nil then
+				savedAtmosphereClouds[obj] = (obj.Density > 0)
+			end
+			pcall(function()
+				obj.Density = 0
+			end)
+		elseif obj:IsA("Clouds") then
+			if savedAtmosphereClouds[obj] == nil then
+				savedAtmosphereClouds[obj] = obj.Enabled
+			end
+			pcall(function()
+				obj.Enabled = false
+			end)
+		end
+	end
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		if not savedWaterState then
+			savedWaterState = {
+				WaterWaveSize = terrain.WaterWaveSize,
+				WaterWaveSpeed = terrain.WaterWaveSpeed,
+				WaterReflectance = terrain.WaterReflectance,
+				WaterTransparency = terrain.WaterTransparency,
+				Decoration = terrain.Decoration,
+			}
+		end
+		pcall(function()
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 0.2
+			terrain.Decoration = false
+		end)
+	end
+
+	local charSet = buildCharacterSet()
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("ParticleEmitter") then
+			if savedParticles[obj] == nil then
+				savedParticles[obj] = obj.Enabled
+			end
+			obj.Enabled = false
+		elseif obj:IsA("Trail") then
+			if savedTrails[obj] == nil then
+				savedTrails[obj] = obj.Enabled
+			end
+			obj.Enabled = false
+		elseif obj:IsA("Beam") then
+			if savedBeams[obj] == nil then
+				savedBeams[obj] = obj.Enabled
+			end
+			obj.Enabled = false
+		elseif obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
+			if savedLights[obj] == nil then
+				savedLights[obj] = obj.Enabled
+			end
+			obj.Enabled = false
+		elseif obj:IsA("BasePart") then
+			if savedPartShadows[obj] == nil then
+				savedPartShadows[obj] = obj.CastShadow
+			end
+			if obj.CastShadow and not isPartInCharacterSet(obj, charSet) then
+				obj.CastShadow = false
+			end
+		end
+	end
+end
+
+local function restoreOptimizations()
+	if savedLightingState then
+		pcall(function()
+			Lighting.GlobalShadows = savedLightingState.GlobalShadows
+			Lighting.EnvironmentSpecularScale = savedLightingState.EnvironmentSpecularScale
+			Lighting.EnvironmentDiffuseScale = savedLightingState.EnvironmentDiffuseScale
+		end)
+		savedLightingState = nil
+	end
+
+	for obj, wasEnabled in pairs(savedPostEffects) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Enabled = wasEnabled
+			end)
+		end
+	end
+	table.clear(savedPostEffects)
+
+	for obj, prevVal in pairs(savedAtmosphereClouds) do
+		if obj and obj.Parent then
+			pcall(function()
+				if obj:IsA("Atmosphere") then
+					obj.Density = prevVal and 0.3 or 0
+				elseif obj:IsA("Clouds") then
+					obj.Enabled = prevVal
+				end
+			end)
+		end
+	end
+	table.clear(savedAtmosphereClouds)
+
+	for obj, wasEnabled in pairs(savedLights) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Enabled = wasEnabled
+			end)
+		end
+	end
+	table.clear(savedLights)
+
+	for part, hadShadow in pairs(savedPartShadows) do
+		if part and part.Parent then
+			pcall(function()
+				part.CastShadow = hadShadow
+			end)
+		end
+	end
+	table.clear(savedPartShadows)
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain and savedWaterState then
+		pcall(function()
+			terrain.WaterWaveSize = savedWaterState.WaterWaveSize
+			terrain.WaterWaveSpeed = savedWaterState.WaterWaveSpeed
+			terrain.WaterReflectance = savedWaterState.WaterReflectance
+			terrain.WaterTransparency = savedWaterState.WaterTransparency
+			terrain.Decoration = savedWaterState.Decoration
+		end)
+		savedWaterState = nil
+	end
+
+	for obj, wasEnabled in pairs(savedParticles) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Enabled = wasEnabled
+			end)
+		end
+	end
+	table.clear(savedParticles)
+
+	for obj, wasEnabled in pairs(savedTrails) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Enabled = wasEnabled
+			end)
+		end
+	end
+	table.clear(savedTrails)
+
+	for obj, wasEnabled in pairs(savedBeams) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Enabled = wasEnabled
+			end)
+		end
+	end
+	table.clear(savedBeams)
+end
+
+local function setFpsBoost(enabled)
+	fpsBoostEnabled = enabled
+	optimizeRescanTimer = 0
+	if fpsBoostEnabled then
+		applyOptimizations()
+	else
+		restoreOptimizations()
+	end
+end
+
+--========================[ ALVO, PREDIÇÃO E CÂMERA MOBILE ]========================
+local function getAimPart(char)
+	if not char then
+		return nil
+	end
+	if lockMode == "CamLock" then
+		return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head") or char.PrimaryPart
+	end
+	return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+end
+
+local function getVelPart(char)
+	if not char then
+		return nil
+	end
+	return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChild("Head")
+end
+
+local function isTargetAlive(plr)
+	if not plr or plr == player or not plr.Parent then
+		return false
+	end
+	local char = plr.Character
+	if not char or not char.Parent then
+		return false
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	return not (humanoid and humanoid.Health <= 0)
+end
+
+local function getTargetDistanceFromSelf(plr)
+	if not plr or not plr.Character then
+		return nil
+	end
+	local root = getVelPart(plr.Character)
+	if not root then
+		return nil
+	end
+	local myChar = player.Character
+	local myRoot = myChar and getVelPart(myChar)
+	if not myRoot then
+		return nil
+	end
+	return (root.Position - myRoot.Position).Magnitude
+end
+
+local function isValidTarget(plr)
+	if not isTargetAlive(plr) or isExcluded(plr) then
+		return false
+	end
+	local root = getVelPart(plr.Character)
+	if not root then
+		return false
+	end
+
+	if minSelfToTargetDist > 0 then
+		local dist = getTargetDistanceFromSelf(plr)
+		if dist and dist < minSelfToTargetDist then
+			return false
+		end
+	end
+
+	if maxLockDistance > 0 then
+		local dist = getTargetDistanceFromSelf(plr)
+		if dist and dist > maxLockDistance then
+			return false
+		end
+	end
+
+	return true
+end
+
+local function getBodyCenterAndHeight(char)
+	local root = getVelPart(char)
+	if not root then
+		return nil, 5
+	end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	local bodyHeight = (humanoid and humanoid.RigType == Enum.HumanoidRigType.R6) and 5.0 or 5.5
+	local stableCenter = Vector3.new(root.Position.X, root.Position.Y + midBodyOffsetStuds, root.Position.Z)
+
+	return stableCenter, bodyHeight
+end
+
+local function getMobileAimCenter(cam)
+	return Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+end
+
+local function getAngleToTargetDeg(part, cam, aim2D)
+	local camPos = cam.CFrame.Position
+	local toPart = part.Position - camPos
+	if toPart.Magnitude < 1e-4 then
+		return 0, true
+	end
+
+	local lookDir = cam.CFrame.LookVector
+	local dot = math.clamp(lookDir:Dot(toPart.Unit), -1, 1)
+	local angleDeg = math.deg(math.acos(dot))
+	local _, onScreen = cam:WorldToViewportPoint(part.Position)
+	return angleDeg, onScreen
+end
+
+local function computeTargetScore(part, cam, aim2D, myRoot)
+	local angleDeg, onScreen = getAngleToTargetDeg(part, cam, aim2D)
+	if not onScreen then
+		return math.huge
+	end
+	if maxLockConeDeg > 0 and angleDeg > maxLockConeDeg then
+		return math.huge
+	end
+
+	local coneRef = math.max(5, maxLockConeDeg > 0 and maxLockConeDeg or 35)
+	local normAngle = math.clamp(angleDeg / coneRef, 0, 1.5)
+	local focusCost = normAngle ^ 1.85
+
+	local maxRefDist = (maxLockDistance > 0) and maxLockDistance or 2000
+	local normDist = 0.5
+	if myRoot then
+		local wDist = (part.Position - myRoot.Position).Magnitude
+		normDist = math.clamp(wDist / maxRefDist, 0, 1.5)
+	end
+
+	local wFocus = math.max(0, cameraFocusWeight)
+	local wProx = math.max(0, proximityWeight)
+	local sumW = wFocus + wProx
+	if sumW < 1e-4 then
+		wFocus = 1
+		sumW = 1
+	end
+
+	return ((focusCost * (wFocus / sumW)) + (normDist * (wProx / sumW)))
+end
+
+local function findClosest()
+	if lockedMode and isTargetAlive(fixedTarget) and not isExcluded(fixedTarget) then
+		return fixedTarget
+	elseif lockedMode then
+		lockedMode = false
+		fixedTarget = nil
+	end
+
+	local cam = getCurrentCam()
+	if not cam then
+		return nil
+	end
+
+	local aim2D = getMobileAimCenter(cam)
+	local bestPlr = nil
+	local bestScore = math.huge
+
+	local myChar = player.Character
+	local myRoot = myChar and getVelPart(myChar)
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isValidTarget(plr) then
+			local part = getAimPart(plr.Character)
+			if part then
+				local score = computeTargetScore(part, cam, aim2D, myRoot)
+				if score < bestScore then
+					bestScore = score
+					bestPlr = plr
+				end
+			end
+		end
+	end
+
+	return bestPlr
+end
+
+local function findAutoPredictTarget()
+	if lockedMode and isTargetAlive(fixedTarget) and not isExcluded(fixedTarget) then
+		return fixedTarget
+	elseif lockedMode then
+		lockedMode = false
+		fixedTarget = nil
+	end
+
+	local cam = getCurrentCam()
+	local myChar = player.Character
+	local myRoot = myChar and getVelPart(myChar)
+
+	local center2D = cam and getMobileAimCenter(cam) or Vector2.zero
+	local bestPlr = nil
+	local bestScore = math.huge
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isValidTarget(plr) then
+			local part = getAimPart(plr.Character)
+			if part then
+				if cam then
+					local score = computeTargetScore(part, cam, center2D, myRoot)
+					if score < bestScore then
+						bestScore = score
+						bestPlr = plr
+					end
+				elseif myRoot then
+					local wDist = (part.Position - myRoot.Position).Magnitude
+					if wDist < bestScore then
+						bestScore = wDist
+						bestPlr = plr
+					end
+				end
+			end
+		end
+	end
+
+	return bestPlr
+end
+
+local function getPredictedTargetPosition(plr, dt)
+	if not isTargetAlive(plr) or isExcluded(plr) then
+		return nil, nil
+	end
+
+	local char = plr.Character
+	local midPos, bodyHeight = getBodyCenterAndHeight(char)
+	local aimPart = getAimPart(char)
+	local velPart = getVelPart(char)
+	if not midPos or not aimPart then
+		return nil, nil
+	end
+
+	local rawVel = velPart and velPart.AssemblyLinearVelocity or Vector3.zero
+	if rawVel.Magnitude < 1.0 then
+		rawVel = Vector3.zero
+	end
+
+	if not hasKinematics then
+		filteredVel = rawVel
+		prevRawVel = rawVel
+		filteredAcc = Vector3.zero
+		hasKinematics = true
+	else
+		local vAlpha = math.clamp(1 - math.exp(-velSmoothing * dt), 0, 1)
+		filteredVel = filteredVel:Lerp(rawVel, vAlpha)
+
+		local rawAcc = (rawVel - prevRawVel) / math.max(dt, 1 / 240)
+		prevRawVel = rawVel
+
+		if rawAcc.Magnitude > maxAccelStudsPerSec2 then
+			rawAcc = rawAcc.Unit * maxAccelStudsPerSec2
+		end
+		local aAlpha = math.clamp(1 - math.exp(-accSmoothing * dt), 0, 1)
+		filteredAcc = filteredAcc:Lerp(rawAcc, aAlpha)
+	end
+
+	local leadTime = getEffectivePredictionTime()
+
+	if lockMode == "CamLock" then
+		local distToTarget = getTargetDistanceFromSelf(plr) or 40
+		local closeFactor = (closeRangeSmoothCutoff > 0) and math.clamp(distToTarget / closeRangeSmoothCutoff, 0.15, 1.0) or 1.0
+
+		local activeVel = filteredVel:Lerp(rawVel, 0.72)
+		local speedMag = activeVel.Magnitude
+		local camLead = (speedMag < 1.0) and 0 or (leadTime * closeFactor)
+		local cappedVel = (speedMag > 120) and (activeVel.Unit * 120) or activeVel
+		local deltaPos = cappedVel * camLead
+		local camTargetPos = Vector3.new(
+			aimPart.Position.X + deltaPos.X,
+			aimPart.Position.Y + (deltaPos.Y * verticalWeight),
+			aimPart.Position.Z + deltaPos.Z
+		)
+		return aimPart.Position, camTargetPos
+	end
+
+	local isDashBrake = (prevRawVel.Magnitude > 28) and (rawVel.Magnitude < 12)
+	local effectiveVel = isDashBrake and filteredVel or filteredVel:Lerp(rawVel, 0.35)
+	local horizVel = Vector3.new(effectiveVel.X * lateralWeight, 0, effectiveVel.Z * lateralWeight)
+	local horizAcc = Vector3.new(filteredAcc.X * lateralWeight, 0, filteredAcc.Z * lateralWeight)
+	local deltaHoriz = (horizVel * leadTime) + (horizAcc * (0.5 * leadTime * leadTime * accelWeight))
+
+	local cam = getCurrentCam()
+	if cam and horizVel.Magnitude > 1.2 then
+		local camRightFlat = Vector3.new(cam.CFrame.RightVector.X, 0, cam.CFrame.RightVector.Z)
+		if camRightFlat.Magnitude > 1e-4 then
+			camRightFlat = camRightFlat.Unit
+			local dotRight = horizVel:Dot(camRightFlat)
+			if math.abs(dotRight) > 0.3 then
+				lastSideSign = math.sign(dotRight)
+			end
+		end
+	elseif horizVel.Magnitude <= 1.2 then
+		lastSideSign = (sideWhenStationary == "Left") and -1 or 1
+	end
+
+	local deltaY = (effectiveVel.Y * leadTime) * verticalWeight
+	local rawPredictedPos = Vector3.new(midPos.X + deltaHoriz.X, midPos.Y + deltaY, midPos.Z + deltaHoriz.Z)
+
+	if not smoothedPredictPos then
+		smoothedPredictPos = rawPredictedPos
+	else
+		if (smoothedPredictPos - midPos).Magnitude > 28 then
+			smoothedPredictPos = rawPredictedPos
+		else
+			local pAlpha = math.clamp(1 - math.exp(-predictSmoothness * dt), 0, 1)
+			smoothedPredictPos = smoothedPredictPos:Lerp(rawPredictedPos, pAlpha)
+		end
+	end
+
+	if cam then
+		local screenPos, onScreen = cam:WorldToViewportPoint(smoothedPredictPos)
+		if onScreen and screenPos.Z > 0 then
+			local topPos = midPos + Vector3.new(0, bodyHeight * 0.5, 0)
+			local botPos = midPos - Vector3.new(0, bodyHeight * 0.5, 0)
+			local midScreen = cam:WorldToViewportPoint(midPos)
+			local topScreen = cam:WorldToViewportPoint(topPos)
+			local botScreen = cam:WorldToViewportPoint(botPos)
+
+			local visualHeightPx = math.abs(botScreen.Y - topScreen.Y)
+			if visualHeightPx < 10 then
+				visualHeightPx = 60
+			end
+			local sidePx = math.clamp(visualHeightPx * sideScreenScale, sideScreenMinPx, sideScreenMaxPx)
+			local finalX = math.clamp(screenPos.X + (lastSideSign * sidePx), 16, math.max(16, cam.ViewportSize.X - 16))
+			local finalY = math.clamp(midScreen.Y, 16, math.max(16, cam.ViewportSize.Y - 16))
+
+			local depth = (smoothedPredictPos - cam.CFrame.Position):Dot(cam.CFrame.LookVector)
+			if depth < 1 then
+				depth = screenPos.Z
+			end
+			local unitRay = cam:ViewportPointToRay(finalX, finalY)
+			lastDotWorldPos = unitRay.Origin + (unitRay.Direction.Unit * depth)
+		elseif not lastDotWorldPos then
+			lastDotWorldPos = smoothedPredictPos
+		end
+	end
+
+	return midPos, smoothedPredictPos
+end
+
+local function setPredictedOutput(currentPos, predictedPos, targetPlr)
+	lastPredictedPos = predictedPos
+	local exposedPos = (lockMode == "OnlyPredict" and lastDotWorldPos) or predictedPos
+	writeAttr("CurrentTargetPos", currentPos)
+	writeAttr("PredictedPos", exposedPos)
+	writeAttr("PredictedTarget", targetPlr and targetPlr.Name or nil)
+end
+
+local function getSelfMovementSpeed()
+	local char = player.Character
+	local root = char and getVelPart(char)
+	return root and root.AssemblyLinearVelocity.Magnitude or 0
+end
+
+local function applyCameraLock(dt, targetWorldPos, isCamLock)
+	local cam = getCurrentCam()
+	if not cam then
+		return
+	end
+
+	local camPos = cam.CFrame.Position
+	local toTarget = targetWorldPos - camPos
+	local dist = toTarget.Magnitude
+
+	if dist < 1e-4 then
+		return
+	end
+
+	local desiredLook = toTarget / dist
+	local currentLook = cam.CFrame.LookVector
+
+	if isCamLock then
+		local isVeryClose = (closeRangeSmoothCutoff > 0) and (dist <= closeRangeSmoothCutoff)
+		if (isVeryClose and closeRangeMaxSmooth <= 0) or (dist < minCamToTargetDist) then
+			cam.CFrame = CFrame.lookAt(camPos, camPos + desiredLook)
+			return
+		end
+
+		local effectiveSmooth = camSmoothness
+		local speedBoost = 1.0
+		if isVeryClose then
+			local tClose = math.clamp(dist / math.max(closeRangeSmoothCutoff, 1e-4), 0, 1)
+			effectiveSmooth = closeRangeMaxSmooth + ((camSmoothness - closeRangeMaxSmooth) * (tClose ^ 2))
+			speedBoost = closeRangeSpeedBoost
+		else
+			local selfSpeed = getSelfMovementSpeed()
+			speedBoost = (selfSpeed > 18) and fastSelfMoveBoost or 1.0
+		end
+
+		local alpha = math.clamp(1 - math.exp(-effectiveSmooth * speedBoost * dt), 0, 1)
+		local finalLook = currentLook:Lerp(desiredLook, alpha)
+		finalLook = (finalLook.Magnitude < 1e-5) and desiredLook or finalLook.Unit
+		cam.CFrame = CFrame.lookAt(camPos, camPos + finalLook)
+		return
+	end
+
+	if dist < 1.5 then
+		return
+	end
+
+	local angleDeg = math.deg(math.acos(math.clamp(currentLook:Dot(desiredLook), -1, 1)))
+	if angleDeg <= deadzoneDegPredict then
+		return
+	end
+
+	local alpha = math.clamp(1 - math.exp(-ONLY_PREDICT_INTENSITY * dt), 0, 1)
+	local blendedLook = currentLook:Lerp(desiredLook, alpha)
+	if blendedLook.Magnitude < 1e-5 then
+		return
+	end
+	blendedLook = blendedLook.Unit
+
+	local stepAngleDeg = math.deg(math.acos(math.clamp(currentLook:Dot(blendedLook), -1, 1)))
+	local maxStepDeg = maxDegreesPerSecPredict * dt
+
+	local finalLook = blendedLook
+	if stepAngleDeg > maxStepDeg and stepAngleDeg > 1e-4 then
+		finalLook = currentLook:Lerp(blendedLook, maxStepDeg / stepAngleDeg).Unit
+	end
+
+	cam.CFrame = CFrame.lookAt(camPos, camPos + finalLook)
+end
+
+startAimSession = function()
+	aiming = true
+	resetKinematics()
+	lockTarget = (lockMode == "OnlyPredict") and findAutoPredictTarget() or findClosest()
+	if lockTarget then
+		lastLocked = lockTarget
+	end
+	local cam = getCurrentCam()
+	if cam then
+		cam.FieldOfView = fov
+	end
+	updateStatus()
+end
+
+stopAiming = function()
+	aiming = false
+	lockedMode = false
+	fixedTarget = nil
+	lockTarget = nil
+	resetKinematics()
+	setPredictedOutput(nil, nil, nil)
+	updateStatus()
+end
+
+--========================[ INTERFACE MOBILE BLINDADA ]========================
+local function addCorner(inst, radius)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, radius or 8)
+	corner.Parent = inst
+end
+
+local function addStroke(inst, color, transparency, thickness)
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color or Color3.fromRGB(51, 59, 74)
+	stroke.Thickness = thickness or 1
+	stroke.Transparency = transparency or 0.35
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = inst
+	return stroke
+end
+
+local function setBoxState(btn, stroke, isMarked, bgOn, borderOn, bgOff, textOff)
+	if isMarked then
+		btn.BackgroundColor3 = bgOn or Color3.fromRGB(21, 128, 61)
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		if stroke then
+			stroke.Color = borderOn or Color3.fromRGB(74, 222, 128)
+			stroke.Transparency = 0.1
+		end
+	else
+		btn.BackgroundColor3 = bgOff or Color3.fromRGB(27, 32, 43)
+		btn.TextColor3 = textOff or Color3.fromRGB(165, 178, 198)
+		if stroke then
+			stroke.Color = Color3.fromRGB(51, 59, 74)
+			stroke.Transparency = 0.45
+		end
+	end
+end
+
+local function mountScreenGui()
+	local containers = {}
+	if type(gethui) == "function" then
+		local okHui, hui = pcall(gethui)
+		if okHui and typeof(hui) == "Instance" then
+			table.insert(containers, hui)
+		end
+	end
+	local pg = player:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		local okPg, waited = pcall(function()
+			return player:WaitForChild("PlayerGui", 10)
+		end)
+		if okPg and waited then
+			pg = waited
+		end
+	end
+	if pg then
+		table.insert(containers, pg)
+	end
+
+	for _, cont in ipairs(containers) do
+		for _, child in ipairs(cont:GetChildren()) do
+			if child.Name == "AimLockMobileGUI" or child.Name == "AimLockExclusionGUI" then
+				pcall(function()
+					child:Destroy()
+				end)
+			end
+		end
+	end
+
+	for _, cont in ipairs(containers) do
+		local createdGui = nil
+		local okMount = pcall(function()
+			local g = Instance.new("ScreenGui")
+			g.Name = "AimLockMobileGUI"
+			g.ResetOnSpawn = false
+			g.IgnoreGuiInset = true
+			g.DisplayOrder = 100
+			g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+			pcall(function()
+				g.ScreenInsets = Enum.ScreenInsets.None
+			end)
+			g.Parent = cont
+			createdGui = g
+		end)
+		if okMount and createdGui and createdGui.Parent then
+			return createdGui, cont:GetFullName()
+		end
+	end
+
+	return nil, nil
+end
+
+local gui, mountedPath = mountScreenGui()
+if not gui then
+	warn("[AimLock Mobile] Falha crítica ao montar ScreenGui.")
+	return
+end
+runtimeGui = gui
+warn("[AimLock Mobile] UI montada com sucesso em:", mountedPath)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Name = "StatusHud"
+statusLabel.Size = UDim2.fromOffset(220, 44)
+statusLabel.Position = UDim2.fromOffset(12, 42)
+statusLabel.BackgroundTransparency = 0.15
+statusLabel.BackgroundColor3 = Color3.fromRGB(17, 20, 27)
+statusLabel.Font = Enum.Font.GothamBold
+statusLabel.TextSize = 12
+statusLabel.Parent = gui
+addCorner(statusLabel, 8)
+addStroke(statusLabel)
+
+local toggleModalBtn = Instance.new("TextButton")
+toggleModalBtn.Name = "OpenConfigButton"
+toggleModalBtn.Size = UDim2.fromOffset(220, 34)
+toggleModalBtn.Position = UDim2.fromOffset(12, 92)
+toggleModalBtn.BackgroundColor3 = Color3.fromRGB(24, 29, 38)
+toggleModalBtn.BorderSizePixel = 0
+toggleModalBtn.Font = Enum.Font.GothamBold
+toggleModalBtn.TextSize = 12
+toggleModalBtn.TextColor3 = Color3.fromRGB(226, 232, 240)
+toggleModalBtn.Text = "Configurações"
+toggleModalBtn.Parent = gui
+addCorner(toggleModalBtn, 8)
+addStroke(toggleModalBtn, Color3.fromRGB(59, 130, 246), 0.35)
+
+local statsHudLabel = Instance.new("TextLabel")
+statsHudLabel.Name = "FpsPingHud"
+statsHudLabel.Size = UDim2.fromOffset(220, 26)
+statsHudLabel.Position = UDim2.fromOffset(12, 132)
+statsHudLabel.BackgroundTransparency = 0.15
+statsHudLabel.BackgroundColor3 = Color3.fromRGB(17, 20, 27)
+statsHudLabel.Font = Enum.Font.GothamMedium
+statsHudLabel.TextSize = 11
+statsHudLabel.TextColor3 = Color3.fromRGB(125, 211, 252)
+statsHudLabel.Parent = gui
+addCorner(statsHudLabel, 7)
+addStroke(statsHudLabel)
+
+--========================[ BOTÃO MOBILE (ARRASTE LIMPO + LOCK) ]========================
+local function getDefaultMobileButtonPos()
+	local cam = getCurrentCam()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	return math.max(10, vp.X - mobileButtonSize - 44), math.max(10, math.floor(vp.Y * 0.56))
+end
+
+local function clampMobileButtonPos(x, y)
+	local cam = getCurrentCam()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local cx = math.clamp(x, 10, math.max(10, vp.X - mobileButtonSize - 10))
+	local cy = math.clamp(y, 10, math.max(10, vp.Y - mobileButtonSize - 10))
+	return cx, cy
+end
+
+local initX, initY
+if type(savedPosX) == "number" and type(savedPosY) == "number" then
+	initX, initY = clampMobileButtonPos(savedPosX, savedPosY)
+else
+	initX, initY = getDefaultMobileButtonPos()
+	saveMobileSessionState(initX, initY)
+end
+
+local mobileLockBtn = Instance.new("TextButton")
+mobileLockBtn.Name = "MobileLockButton"
+mobileLockBtn.Size = UDim2.fromOffset(mobileButtonSize, mobileButtonSize)
+mobileLockBtn.Position = UDim2.fromOffset(initX, initY)
+mobileLockBtn.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
+mobileLockBtn.BackgroundTransparency = mobileButtonTransparency
+mobileLockBtn.BorderSizePixel = 0
+mobileLockBtn.AutoButtonColor = false
+mobileLockBtn.Active = true
+mobileLockBtn.Font = Enum.Font.GothamBold
+mobileLockBtn.TextSize = 12
+mobileLockBtn.TextWrapped = true
+mobileLockBtn.TextColor3 = Color3.fromRGB(241, 245, 249)
+mobileLockBtn.Text = "SEGURAR\nLOCK"
+mobileLockBtn.Parent = gui
+addCorner(mobileLockBtn, 999)
+local mobileBtnStroke = addStroke(mobileLockBtn, Color3.fromRGB(59, 130, 246), 0.25, 2)
+
+local isDraggingButton = false
+
+local function applyMobileButtonBounds(newX, newY, persist)
+	local targetX = (type(newX) == "number") and newX or mobileLockBtn.Position.X.Offset
+	local targetY = (type(newY) == "number") and newY or mobileLockBtn.Position.Y.Offset
+	local cx, cy = clampMobileButtonPos(targetX, targetY)
+	mobileLockBtn.Position = UDim2.fromOffset(cx, cy)
+	if persist then
+		saveMobileSessionState(cx, cy)
+	end
+end
+
+local function updateMobileButtonVisual()
+	local activeState = aiming or lockedMode
+	mobileLockBtn.Visible = statusVisible and mobileButtonVisible
+	mobileLockBtn.Size = UDim2.fromOffset(mobileButtonSize, mobileButtonSize)
+	applyMobileButtonBounds(nil, nil, false)
+
+	local strokeTrans = math.clamp(mobileButtonTransparency * 0.65, 0.05, 0.75)
+
+	if isDraggingButton then
+		mobileLockBtn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
+		mobileLockBtn.BackgroundTransparency = 0.10
+		mobileLockBtn.Text = "MOVER"
+		mobileBtnStroke.Color = Color3.fromRGB(147, 197, 253)
+		mobileBtnStroke.Transparency = 0.05
+	elseif activeState then
+		mobileLockBtn.BackgroundColor3 = Color3.fromRGB(21, 128, 61)
+		mobileLockBtn.BackgroundTransparency = math.clamp(mobileButtonTransparency - 0.08, 0, 0.85)
+		mobileLockBtn.Text = lockMode == "CamLock" and "LOCK\nON" or "PRED\nON"
+		mobileBtnStroke.Color = Color3.fromRGB(74, 222, 128)
+		mobileBtnStroke.Transparency = math.min(strokeTrans, 0.25)
+	else
+		mobileLockBtn.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
+		mobileLockBtn.BackgroundTransparency = mobileButtonTransparency
+		mobileLockBtn.Text = mobileButtonMode == "Hold" and "SEGURAR\nLOCK" or "LOCK\nOFF"
+		mobileBtnStroke.Color = mobileButtonDraggable and Color3.fromRGB(59, 130, 246) or Color3.fromRGB(148, 163, 184)
+		mobileBtnStroke.Transparency = strokeTrans
+	end
+end
+
+-- Arraste e clique separados de forma limpa:
+-- Se mobileButtonDraggable = true, o gesto só ativa o lock se o dedo NÃO arrastar além de DRAG_THRESHOLD_PX.
+do
+	local activeInput = nil
+	local pressOrigin = nil
+	local btnStartPos = nil
+	local dragCommitted = false
+	local holdStartedByTouch = false
+
+	local function isPointerInput(input)
+		return input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1
+	end
+
+	trackConn(mobileLockBtn.InputBegan:Connect(function(input)
+		if not isPointerInput(input) or activeInput then
+			return
+		end
+
+		activeInput = input
+		pressOrigin = input.Position
+		btnStartPos = mobileLockBtn.Position
+		dragCommitted = false
+		holdStartedByTouch = false
+
+		-- Se arrastar está desativado, o lock responde imediatamente no toque.
+		if not mobileButtonDraggable then
+			if mobileButtonMode == "Hold" then
+				holdStartedByTouch = true
+				startAimSession()
+			else
+				if aiming then
+					stopAiming()
+				else
+					startAimSession()
+				end
+			end
+		end
+	end))
+
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if not activeInput or input ~= activeInput then
+			return
+		end
+		if not mobileButtonDraggable then
+			return
+		end
+
+		local delta = input.Position - pressOrigin
+		if not dragCommitted and delta.Magnitude >= DRAG_THRESHOLD_PX then
+			dragCommitted = true
+			isDraggingButton = true
+			updateMobileButtonVisual()
+		end
+
+		if dragCommitted then
+			applyMobileButtonBounds(btnStartPos.X.Offset + delta.X, btnStartPos.Y.Offset + delta.Y, false)
+		end
+	end))
+
+	local function finishPointerInteraction(input)
+		if not activeInput or input ~= activeInput then
+			return
+		end
+
+		local wasDragging = dragCommitted
+		activeInput = nil
+		pressOrigin = nil
+		btnStartPos = nil
+		dragCommitted = false
+		isDraggingButton = false
+
+		if wasDragging then
+			saveMobileSessionState(mobileLockBtn.Position.X.Offset, mobileLockBtn.Position.Y.Offset)
+			updateMobileButtonVisual()
+			refreshModalUI()
+			return
+		end
+
+		if mobileButtonDraggable then
+			-- Toque limpo (sem arrastar): executa o lock no modo escolhido
+			if mobileButtonMode == "Hold" then
+				-- Em modo Hold sem arraste prévio, alterna ou mantém caso queira segurar em outro toque
+				if aiming then
+					stopAiming()
+				else
+					startAimSession()
+				end
+			else
+				if aiming then
+					stopAiming()
+				else
+					startAimSession()
+				end
+			end
+		else
+			if holdStartedByTouch and mobileButtonMode == "Hold" then
+				holdStartedByTouch = false
+				stopAiming()
+			end
+		end
+
+		updateMobileButtonVisual()
+	end
+
+	trackConn(mobileLockBtn.InputEnded:Connect(finishPointerInteraction))
+	trackConn(UserInputService.InputEnded:Connect(finishPointerInteraction))
+end
+
+local function updateStatsHudText()
+	statsHudLabel.Text = string.format("FPS %d   •   %d ms", currentFps, currentPingMs)
+end
+
+updateStatus = function()
+	local activeLabel = aiming and (lockMode == "CamLock" and "LOCK ON" or "PRED ON") or "LOCK OFF"
+	statusLabel.Text = string.format("%s  •  FOV %d\n%s", lockMode, fov, activeLabel)
+	statusLabel.TextColor3 = aiming and Color3.fromRGB(74, 222, 128) or Color3.fromRGB(250, 204, 21)
+	toggleModalBtn.Text = "Configurações"
+	statusLabel.Visible = statusVisible
+	toggleModalBtn.Visible = statusVisible
+	statsHudLabel.Visible = statusVisible and showStatsHud
+	updateStatsHudText()
+	updateMobileButtonVisual()
+	refreshModalUI()
+end
+updateStatus()
+
+--========================[ MODAL DE CONFIGURAÇÃO MOBILE ]========================
+local modal = nil
+local modalConnections = {}
+
+local function destroyModal()
+	for _, conn in ipairs(modalConnections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(modalConnections)
+	refreshModalUI = function() end
+
+	if modal then
+		modal:Destroy()
+		modal = nil
+	end
+end
+
+local function createSectionLabel(parent, text, yPos)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -24, 0, 16)
+	lbl.Position = UDim2.fromOffset(12, yPos)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 10
+	lbl.TextColor3 = Color3.fromRGB(148, 163, 184)
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = string.upper(text)
+	lbl.Parent = parent
+end
+
+local function createStepperRow(parent, yPos)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -24, 0, 34)
+	row.Position = UDim2.fromOffset(12, yPos)
+	row.BackgroundColor3 = Color3.fromRGB(24, 29, 38)
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	addCorner(row, 7)
+	addStroke(row)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -86, 1, 0)
+	lbl.Position = UDim2.fromOffset(10, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 11
+	lbl.TextColor3 = Color3.fromRGB(226, 232, 240)
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local minusBtn = Instance.new("TextButton")
+	minusBtn.Size = UDim2.fromOffset(32, 24)
+	minusBtn.Position = UDim2.new(1, -72, 0.5, -12)
+	minusBtn.BackgroundColor3 = Color3.fromRGB(36, 43, 56)
+	minusBtn.Font = Enum.Font.GothamBold
+	minusBtn.TextSize = 14
+	minusBtn.TextColor3 = Color3.fromRGB(241, 245, 249)
+	minusBtn.Text = "−"
+	minusBtn.BorderSizePixel = 0
+	minusBtn.Parent = row
+	addCorner(minusBtn, 6)
+
+	local plusBtn = Instance.new("TextButton")
+	plusBtn.Size = UDim2.fromOffset(32, 24)
+	plusBtn.Position = UDim2.new(1, -36, 0.5, -12)
+	plusBtn.BackgroundColor3 = Color3.fromRGB(36, 43, 56)
+	plusBtn.Font = Enum.Font.GothamBold
+	plusBtn.TextSize = 14
+	plusBtn.TextColor3 = Color3.fromRGB(241, 245, 249)
+	plusBtn.Text = "+"
+	plusBtn.BorderSizePixel = 0
+	plusBtn.Parent = row
+	addCorner(plusBtn, 6)
+
+	return lbl, minusBtn, plusBtn
+end
+
+local function createModal()
+	destroyModal()
+
+	local cam = getCurrentCam()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local modalW = math.min(370, vp.X - 24)
+	local modalH = math.min(520, vp.Y - 24)
+
+	local frame = Instance.new("Frame")
+	frame.Name = "ConfigModal"
+	frame.Size = UDim2.fromOffset(modalW, modalH)
+	frame.Position = UDim2.new(0.5, -modalW * 0.5, 0.5, -modalH * 0.5)
+	frame.BackgroundColor3 = Color3.fromRGB(17, 20, 27)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+	modal = frame
+	addCorner(frame, 10)
+	addStroke(frame, Color3.fromRGB(51, 59, 74), 0.25)
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 42)
+	header.BackgroundColor3 = Color3.fromRGB(22, 26, 35)
+	header.BorderSizePixel = 0
+	header.Parent = frame
+	addCorner(header, 10)
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -52, 1, 0)
+	titleLabel.Position = UDim2.fromOffset(14, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 14
+	titleLabel.TextColor3 = Color3.fromRGB(241, 245, 249)
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.Text = "Configurações Mobile"
+	titleLabel.Parent = header
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(30, 30)
+	closeBtn.Position = UDim2.new(1, -40, 0.5, -15)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(30, 36, 48)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 12
+	closeBtn.TextColor3 = Color3.fromRGB(203, 213, 225)
+	closeBtn.Text = "✕"
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Parent = header
+	addCorner(closeBtn, 6)
+	closeBtn.MouseButton1Click:Connect(destroyModal)
+
+	local tabBar = Instance.new("Frame")
+	tabBar.Size = UDim2.new(1, -24, 0, 32)
+	tabBar.Position = UDim2.fromOffset(12, 48)
+	tabBar.BackgroundColor3 = Color3.fromRGB(22, 26, 35)
+	tabBar.BorderSizePixel = 0
+	tabBar.Parent = frame
+	addCorner(tabBar, 8)
+	addStroke(tabBar)
+
+	local mainTabBtn = Instance.new("TextButton")
+	mainTabBtn.Size = UDim2.new(0.5, -4, 1, -6)
+	mainTabBtn.Position = UDim2.fromOffset(3, 3)
+	mainTabBtn.Font = Enum.Font.GothamBold
+	mainTabBtn.TextSize = 11
+	mainTabBtn.Text = "Principal"
+	mainTabBtn.BorderSizePixel = 0
+	mainTabBtn.Parent = tabBar
+	addCorner(mainTabBtn, 6)
+	local mainTabStroke = addStroke(mainTabBtn)
+
+	local mobileTabBtn = Instance.new("TextButton")
+	mobileTabBtn.Size = UDim2.new(0.5, -4, 1, -6)
+	mobileTabBtn.Position = UDim2.new(0.5, 1, 0, 3)
+	mobileTabBtn.Font = Enum.Font.GothamBold
+	mobileTabBtn.TextSize = 11
+	mobileTabBtn.Text = "Botão Mobile"
+	mobileTabBtn.BorderSizePixel = 0
+	mobileTabBtn.Parent = tabBar
+	addCorner(mobileTabBtn, 6)
+	local mobileTabStroke = addStroke(mobileTabBtn)
+
+	local mainPage = Instance.new("Frame")
+	mainPage.Size = UDim2.new(1, 0, 1, -86)
+	mainPage.Position = UDim2.fromOffset(0, 86)
+	mainPage.BackgroundTransparency = 1
+	mainPage.Parent = frame
+
+	local mobilePage = Instance.new("ScrollingFrame")
+	mobilePage.Size = UDim2.new(1, 0, 1, -86)
+	mobilePage.Position = UDim2.fromOffset(0, 86)
+	mobilePage.BackgroundTransparency = 1
+	mobilePage.ScrollBarThickness = 4
+	mobilePage.ScrollBarImageColor3 = Color3.fromRGB(100, 116, 139)
+	mobilePage.CanvasSize = UDim2.fromOffset(0, 400)
+	mobilePage.BorderSizePixel = 0
+	mobilePage.Visible = false
+	mobilePage.Parent = frame
+
+	mainTabBtn.MouseButton1Click:Connect(function()
+		activeModalTab = "main"
+		refreshModalUI()
+	end)
+
+	mobileTabBtn.MouseButton1Click:Connect(function()
+		activeModalTab = "mobile"
+		refreshModalUI()
+	end)
+
+	--================[ ABA PRINCIPAL ]================
+	createSectionLabel(mainPage, "Modo", 2)
+
+	local camLockBtn = Instance.new("TextButton")
+	camLockBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	camLockBtn.Position = UDim2.fromOffset(12, 20)
+	camLockBtn.Font = Enum.Font.GothamBold
+	camLockBtn.TextSize = 12
+	camLockBtn.BorderSizePixel = 0
+	camLockBtn.Text = "CamLock"
+	camLockBtn.Parent = mainPage
+	addCorner(camLockBtn, 7)
+	local camLockStroke = addStroke(camLockBtn)
+
+	local onlyPredictBtn = Instance.new("TextButton")
+	onlyPredictBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	onlyPredictBtn.Position = UDim2.new(0.5, 3, 0, 20)
+	onlyPredictBtn.Font = Enum.Font.GothamBold
+	onlyPredictBtn.TextSize = 12
+	onlyPredictBtn.BorderSizePixel = 0
+	onlyPredictBtn.Text = "OnlyPredict"
+	onlyPredictBtn.Parent = mainPage
+	addCorner(onlyPredictBtn, 7)
+	local onlyPredictStroke = addStroke(onlyPredictBtn)
+
+	camLockBtn.MouseButton1Click:Connect(function()
+		lockMode = "CamLock"
+		resetKinematics()
+		updateStatus()
+	end)
+
+	onlyPredictBtn.MouseButton1Click:Connect(function()
+		lockMode = "OnlyPredict"
+		resetKinematics()
+		updateStatus()
+	end)
+
+	createSectionLabel(mainPage, "Câmera & Script", 60)
+
+	local fovLabel, fovMinus, fovPlus = createStepperRow(mainPage, 78)
+
+	fovMinus.MouseButton1Click:Connect(function()
+		fov = math.clamp(fov - FOV_STEP, FOV_MIN, FOV_MAX)
+		local c = getCurrentCam()
+		if c then
+			c.FieldOfView = fov
+		end
+		updateStatus()
+	end)
+
+	fovPlus.MouseButton1Click:Connect(function()
+		fov = math.clamp(fov + FOV_STEP, FOV_MIN, FOV_MAX)
+		local c = getCurrentCam()
+		if c then
+			c.FieldOfView = fov
+		end
+		updateStatus()
+	end)
+
+	local dashBoostBtn = Instance.new("TextButton")
+	dashBoostBtn.Size = UDim2.new(1, -24, 0, 32)
+	dashBoostBtn.Position = UDim2.fromOffset(12, 118)
+	dashBoostBtn.Font = Enum.Font.GothamBold
+	dashBoostBtn.TextSize = 12
+	dashBoostBtn.BorderSizePixel = 0
+	dashBoostBtn.Parent = mainPage
+	addCorner(dashBoostBtn, 7)
+	local dashStroke = addStroke(dashBoostBtn)
+	dashBoostBtn.MouseButton1Click:Connect(activateDashBoostSolora)
+
+	createSectionLabel(mainPage, "Utilitários", 158)
+
+	local statsToggleBtn = Instance.new("TextButton")
+	statsToggleBtn.Size = UDim2.new(0.5, -15, 0, 30)
+	statsToggleBtn.Position = UDim2.fromOffset(12, 176)
+	statsToggleBtn.Font = Enum.Font.GothamBold
+	statsToggleBtn.TextSize = 11
+	statsToggleBtn.BorderSizePixel = 0
+	statsToggleBtn.Parent = mainPage
+	addCorner(statsToggleBtn, 7)
+	local statsStroke = addStroke(statsToggleBtn)
+
+	local boostToggleBtn = Instance.new("TextButton")
+	boostToggleBtn.Size = UDim2.new(0.5, -15, 0, 30)
+	boostToggleBtn.Position = UDim2.new(0.5, 3, 0, 176)
+	boostToggleBtn.Font = Enum.Font.GothamBold
+	boostToggleBtn.TextSize = 11
+	boostToggleBtn.BorderSizePixel = 0
+	boostToggleBtn.Parent = mainPage
+	addCorner(boostToggleBtn, 7)
+	local boostStroke = addStroke(boostToggleBtn)
+
+	local switchDeathBtn = Instance.new("TextButton")
+	switchDeathBtn.Size = UDim2.new(1, -24, 0, 30)
+	switchDeathBtn.Position = UDim2.fromOffset(12, 212)
+	switchDeathBtn.Font = Enum.Font.GothamBold
+	switchDeathBtn.TextSize = 11
+	switchDeathBtn.BorderSizePixel = 0
+	switchDeathBtn.Parent = mainPage
+	addCorner(switchDeathBtn, 7)
+	local switchStroke = addStroke(switchDeathBtn)
+
+	statsToggleBtn.MouseButton1Click:Connect(function()
+		showStatsHud = not showStatsHud
+		if showStatsHud then
+			currentPingMs = readPingMs()
+		end
+		updateStatus()
+	end)
+
+	boostToggleBtn.MouseButton1Click:Connect(function()
+		setFpsBoost(not fpsBoostEnabled)
+		updateStatus()
+	end)
+
+	switchDeathBtn.MouseButton1Click:Connect(function()
+		autoSwitchOnDeath = not autoSwitchOnDeath
+		updateStatus()
+	end)
+
+	createSectionLabel(mainPage, "Exclude List", 250)
+
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Size = UDim2.new(1, -24, 1, -278)
+	scroll.Position = UDim2.fromOffset(12, 268)
+	scroll.ScrollBarThickness = 4
+	scroll.ScrollBarImageColor3 = Color3.fromRGB(100, 116, 139)
+	scroll.BackgroundColor3 = Color3.fromRGB(22, 26, 35)
+	scroll.BorderSizePixel = 0
+	scroll.CanvasSize = UDim2.new()
+	scroll.Parent = mainPage
+	addCorner(scroll, 7)
+	addStroke(scroll)
+
+	local scrollPad = Instance.new("UIPadding")
+	scrollPad.PaddingLeft = UDim.new(0, 6)
+	scrollPad.PaddingRight = UDim.new(0, 6)
+	scrollPad.PaddingTop = UDim.new(0, 6)
+	scrollPad.PaddingBottom = UDim.new(0, 6)
+	scrollPad.Parent = scroll
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.Padding = UDim.new(0, 5)
+	listLayout.Parent = scroll
+
+	--================[ ABA BOTÃO MOBILE ]================
+	createSectionLabel(mobilePage, "Modo de Ativação (Arraste sem ativar quando LIVRE)", 4)
+
+	local holdModeBtn = Instance.new("TextButton")
+	holdModeBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	holdModeBtn.Position = UDim2.fromOffset(12, 22)
+	holdModeBtn.Font = Enum.Font.GothamBold
+	holdModeBtn.TextSize = 11
+	holdModeBtn.BorderSizePixel = 0
+	holdModeBtn.Text = "Toque / Segurar"
+	holdModeBtn.Parent = mobilePage
+	addCorner(holdModeBtn, 7)
+	local holdModeStroke = addStroke(holdModeBtn)
+
+	local toggleModeBtn = Instance.new("TextButton")
+	toggleModeBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	toggleModeBtn.Position = UDim2.new(0.5, 3, 0, 22)
+	toggleModeBtn.Font = Enum.Font.GothamBold
+	toggleModeBtn.TextSize = 11
+	toggleModeBtn.BorderSizePixel = 0
+	toggleModeBtn.Text = "Alternar ON/OFF"
+	toggleModeBtn.Parent = mobilePage
+	addCorner(toggleModeBtn, 7)
+	local toggleModeStroke = addStroke(toggleModeBtn)
+
+	holdModeBtn.MouseButton1Click:Connect(function()
+		mobileButtonMode = "Hold"
+		saveMobileSessionState(nil, nil)
+		updateStatus()
+	end)
+
+	toggleModeBtn.MouseButton1Click:Connect(function()
+		mobileButtonMode = "Toggle"
+		saveMobileSessionState(nil, nil)
+		updateStatus()
+	end)
+
+	createSectionLabel(mobilePage, "Tamanho", 62)
+
+	local sizeBtns = {}
+	for idx, preset in ipairs(MOBILE_SIZES) do
+		local b = Instance.new("TextButton")
+		local widthScale = 1 / #MOBILE_SIZES
+		b.Size = UDim2.new(widthScale, -10, 0, 30)
+		b.Position = UDim2.new((idx - 1) * widthScale, 12, 0, 80)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 11
+		b.BorderSizePixel = 0
+		b.Text = preset.label
+		b.Parent = mobilePage
+		addCorner(b, 7)
+		local st = addStroke(b)
+		b.MouseButton1Click:Connect(function()
+			mobileButtonSize = preset.size
+			updateMobileButtonVisual()
+			saveMobileSessionState(mobileLockBtn.Position.X.Offset, mobileLockBtn.Position.Y.Offset)
+			refreshModalUI()
+		end)
+		sizeBtns[preset.size] = { btn = b, stroke = st }
+	end
+
+	local sizeFineLabel, sizeMinusBtn, sizePlusBtn = createStepperRow(mobilePage, 116)
+	sizeMinusBtn.MouseButton1Click:Connect(function()
+		mobileButtonSize = math.clamp(mobileButtonSize - MOBILE_SIZE_STEP, MOBILE_SIZE_MIN, MOBILE_SIZE_MAX)
+		updateMobileButtonVisual()
+		saveMobileSessionState(mobileLockBtn.Position.X.Offset, mobileLockBtn.Position.Y.Offset)
+		refreshModalUI()
+	end)
+	sizePlusBtn.MouseButton1Click:Connect(function()
+		mobileButtonSize = math.clamp(mobileButtonSize + MOBILE_SIZE_STEP, MOBILE_SIZE_MIN, MOBILE_SIZE_MAX)
+		updateMobileButtonVisual()
+		saveMobileSessionState(mobileLockBtn.Position.X.Offset, mobileLockBtn.Position.Y.Offset)
+		refreshModalUI()
+	end)
+
+	createSectionLabel(mobilePage, "Transparência", 156)
+
+	local transBtns = {}
+	for idx, preset in ipairs(MOBILE_TRANSPARENCIES) do
+		local b = Instance.new("TextButton")
+		local widthScale = 1 / #MOBILE_TRANSPARENCIES
+		b.Size = UDim2.new(widthScale, -9, 0, 30)
+		b.Position = UDim2.new((idx - 1) * widthScale, 12, 0, 174)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 11
+		b.BorderSizePixel = 0
+		b.Text = preset.label
+		b.Parent = mobilePage
+		addCorner(b, 7)
+		local st = addStroke(b)
+		b.MouseButton1Click:Connect(function()
+			mobileButtonTransparency = preset.value
+			saveMobileSessionState(nil, nil)
+			updateMobileButtonVisual()
+			refreshModalUI()
+		end)
+		transBtns[preset.value] = { btn = b, stroke = st }
+	end
+
+	local transFineLabel, transMinusBtn, transPlusBtn = createStepperRow(mobilePage, 210)
+	transMinusBtn.MouseButton1Click:Connect(function()
+		mobileButtonTransparency = math.clamp(math.floor((mobileButtonTransparency - MOBILE_TRANS_STEP) * 100 + 0.5) / 100, MOBILE_TRANS_MIN, MOBILE_TRANS_MAX)
+		saveMobileSessionState(nil, nil)
+		updateMobileButtonVisual()
+		refreshModalUI()
+	end)
+	transPlusBtn.MouseButton1Click:Connect(function()
+		mobileButtonTransparency = math.clamp(math.floor((mobileButtonTransparency + MOBILE_TRANS_STEP) * 100 + 0.5) / 100, MOBILE_TRANS_MIN, MOBILE_TRANS_MAX)
+		saveMobileSessionState(nil, nil)
+		updateMobileButtonVisual()
+		refreshModalUI()
+	end)
+
+	createSectionLabel(mobilePage, "Arraste & Exibição", 250)
+
+	local dragToggleBtn = Instance.new("TextButton")
+	dragToggleBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	dragToggleBtn.Position = UDim2.fromOffset(12, 268)
+	dragToggleBtn.Font = Enum.Font.GothamBold
+	dragToggleBtn.TextSize = 11
+	dragToggleBtn.BorderSizePixel = 0
+	dragToggleBtn.Parent = mobilePage
+	addCorner(dragToggleBtn, 7)
+	local dragStroke = addStroke(dragToggleBtn)
+
+	local mobileVisBtn = Instance.new("TextButton")
+	mobileVisBtn.Size = UDim2.new(0.5, -15, 0, 32)
+	mobileVisBtn.Position = UDim2.new(0.5, 3, 0, 268)
+	mobileVisBtn.Font = Enum.Font.GothamBold
+	mobileVisBtn.TextSize = 11
+	mobileVisBtn.BorderSizePixel = 0
+	mobileVisBtn.Parent = mobilePage
+	addCorner(mobileVisBtn, 7)
+	local mobileVisStroke = addStroke(mobileVisBtn)
+
+	dragToggleBtn.MouseButton1Click:Connect(function()
+		mobileButtonDraggable = not mobileButtonDraggable
+		saveMobileSessionState(nil, nil)
+		updateMobileButtonVisual()
+		refreshModalUI()
+	end)
+
+	mobileVisBtn.MouseButton1Click:Connect(function()
+		mobileButtonVisible = not mobileButtonVisible
+		saveMobileSessionState(nil, nil)
+		updateMobileButtonVisual()
+		refreshModalUI()
+	end)
+
+	local posInfoLabel = Instance.new("TextLabel")
+	posInfoLabel.Size = UDim2.new(1, -24, 0, 22)
+	posInfoLabel.Position = UDim2.fromOffset(12, 306)
+	posInfoLabel.BackgroundTransparency = 1
+	posInfoLabel.Font = Enum.Font.Gotham
+	posInfoLabel.TextSize = 11
+	posInfoLabel.TextColor3 = Color3.fromRGB(148, 163, 184)
+	posInfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+	posInfoLabel.Parent = mobilePage
+
+	local resetPosBtn = Instance.new("TextButton")
+	resetPosBtn.Size = UDim2.new(1, -24, 0, 32)
+	resetPosBtn.Position = UDim2.fromOffset(12, 332)
+	resetPosBtn.BackgroundColor3 = Color3.fromRGB(30, 36, 48)
+	resetPosBtn.TextColor3 = Color3.fromRGB(226, 232, 240)
+	resetPosBtn.Font = Enum.Font.GothamBold
+	resetPosBtn.TextSize = 11
+	resetPosBtn.Text = "Resetar Posição do Botão"
+	resetPosBtn.BorderSizePixel = 0
+	resetPosBtn.Parent = mobilePage
+	addCorner(resetPosBtn, 7)
+	addStroke(resetPosBtn)
+	resetPosBtn.MouseButton1Click:Connect(function()
+		local defX, defY = getDefaultMobileButtonPos()
+		applyMobileButtonBounds(defX, defY, true)
+		refreshModalUI()
+	end)
+
+	local function styleExcludeButton(btn, stroke, plr)
+		local excluded = isExcluded(plr)
+		btn.Text = excluded and (plr.Name .. "  •  EXCLUÍDO") or plr.Name
+		setBoxState(
+			btn,
+			stroke,
+			excluded,
+			Color3.fromRGB(153, 27, 27),
+			Color3.fromRGB(248, 113, 113),
+			Color3.fromRGB(28, 33, 44),
+			Color3.fromRGB(215, 224, 236)
+		)
+	end
+
+	local function rebuildPlayers()
+		for _, c in ipairs(scroll:GetChildren()) do
+			if c:IsA("TextButton") then
+				c:Destroy()
+			end
+		end
+
+		local total = 0
+		local index = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player then
+				index += 1
+				local b = Instance.new("TextButton")
+				b.Size = UDim2.new(1, -6, 0, 30)
+				b.LayoutOrder = index
+				b.Font = Enum.Font.GothamMedium
+				b.TextSize = 12
+				b.Name = plr.Name
+				b.BorderSizePixel = 0
+				b.Parent = scroll
+				addCorner(b, 6)
+				local bStroke = addStroke(b)
+				styleExcludeButton(b, bStroke, plr)
+
+				b.MouseButton1Click:Connect(function()
+					if isExcluded(plr) then
+						removeFromExclude(plr)
+					else
+						addToExclude(plr)
+					end
+					styleExcludeButton(b, bStroke, plr)
+					updateStatus()
+				end)
+
+				total += 35
+			end
+		end
+
+		scroll.CanvasSize = UDim2.fromOffset(0, math.max(0, total - 5))
+	end
+
+	refreshModalUI = function()
+		if not frame or not frame.Parent then
+			return
+		end
+
+		local isMain = (activeModalTab == "main")
+		mainPage.Visible = isMain
+		mobilePage.Visible = not isMain
+
+		setBoxState(mainTabBtn, mainTabStroke, isMain, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+		setBoxState(mobileTabBtn, mobileTabStroke, not isMain, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+
+		local isCam = (lockMode == "CamLock")
+		setBoxState(camLockBtn, camLockStroke, isCam, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+		setBoxState(onlyPredictBtn, onlyPredictStroke, not isCam, Color3.fromRGB(180, 83, 9), Color3.fromRGB(251, 191, 36))
+
+		fovLabel.Text = string.format("FOV:  %d", fov)
+
+		if dashBoostStatus == "ON" then
+			dashBoostBtn.Text = "DashBoostSolora  •  ATIVO"
+			setBoxState(dashBoostBtn, dashStroke, true, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+		elseif dashBoostStatus == "LOADING" then
+			dashBoostBtn.Text = "DashBoostSolora  •  CARREGANDO..."
+			setBoxState(dashBoostBtn, dashStroke, true, Color3.fromRGB(161, 98, 7), Color3.fromRGB(250, 204, 21))
+		elseif dashBoostStatus == "UNAVAIL" then
+			dashBoostBtn.Text = "DashBoostSolora  •  INDISPONÍVEL"
+			setBoxState(dashBoostBtn, dashStroke, true, Color3.fromRGB(71, 85, 105), Color3.fromRGB(148, 163, 184))
+		elseif dashBoostStatus == "ERR" then
+			dashBoostBtn.Text = "DashBoostSolora  •  ERRO"
+			setBoxState(dashBoostBtn, dashStroke, true, Color3.fromRGB(153, 27, 27), Color3.fromRGB(248, 113, 113))
+		else
+			dashBoostBtn.Text = "Ativar DashBoostSolora"
+			setBoxState(dashBoostBtn, dashStroke, false)
+		end
+
+		statsToggleBtn.Text = showStatsHud and "FPS / Ping  •  ON" or "FPS / Ping  •  OFF"
+		setBoxState(statsToggleBtn, statsStroke, showStatsHud, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+
+		boostToggleBtn.Text = fpsBoostEnabled and "Otimizar FPS  •  ON" or "Otimizar FPS  •  OFF"
+		setBoxState(boostToggleBtn, boostStroke, fpsBoostEnabled, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+
+		switchDeathBtn.Text = autoSwitchOnDeath and "Trocar ao Morrer  •  ON" or "Trocar ao Morrer  •  OFF"
+		setBoxState(switchDeathBtn, switchStroke, autoSwitchOnDeath, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+
+		local isHold = (mobileButtonMode == "Hold")
+		setBoxState(holdModeBtn, holdModeStroke, isHold, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+		setBoxState(toggleModeBtn, toggleModeStroke, not isHold, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+
+		for sz, item in pairs(sizeBtns) do
+			setBoxState(item.btn, item.stroke, mobileButtonSize == sz, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+		end
+		sizeFineLabel.Text = string.format("Tamanho Fino:  %d px", mobileButtonSize)
+
+		for trVal, item in pairs(transBtns) do
+			setBoxState(item.btn, item.stroke, math.abs(mobileButtonTransparency - trVal) < 0.01, Color3.fromRGB(29, 78, 216), Color3.fromRGB(96, 165, 250))
+		end
+		transFineLabel.Text = string.format("Transparência Fina:  %d%%", math.floor(mobileButtonTransparency * 100 + 0.5))
+
+		dragToggleBtn.Text = mobileButtonDraggable and "Arrastar  •  LIVRE" or "Arrastar  •  TRAVADO"
+		setBoxState(dragToggleBtn, dragStroke, mobileButtonDraggable, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+
+		mobileVisBtn.Text = mobileButtonVisible and "Botão  •  VISÍVEL" or "Botão  •  OCULTO"
+		setBoxState(mobileVisBtn, mobileVisStroke, mobileButtonVisible, Color3.fromRGB(21, 128, 61), Color3.fromRGB(74, 222, 128))
+
+		posInfoLabel.Text = string.format("Posição salva:  X %d px  •  Y %d px", mobileLockBtn.Position.X.Offset, mobileLockBtn.Position.Y.Offset)
+	end
+
+	rebuildPlayers()
+	refreshModalUI()
+	table.insert(modalConnections, Players.PlayerAdded:Connect(rebuildPlayers))
+	table.insert(modalConnections, Players.PlayerRemoving:Connect(rebuildPlayers))
+end
+
+local function toggleModal()
+	if modal and modal.Parent then
+		destroyModal()
+	else
+		createModal()
+	end
+end
+
+trackConn(toggleModalBtn.MouseButton1Click:Connect(toggleModal))
+
+local viewportConn = nil
+local function bindViewportResize()
+	if viewportConn then
+		pcall(function()
+			viewportConn:Disconnect()
+		end)
+		viewportConn = nil
+	end
+	local cam = getCurrentCam()
+	if cam then
+		viewportConn = trackConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			applyMobileButtonBounds(nil, nil, true)
+			refreshModalUI()
+		end))
+	end
+end
+bindViewportResize()
+trackConn(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindViewportResize))
+
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+	if lastLocked == plr then
+		lastLocked = nil
+	end
+	if fixedTarget == plr then
+		fixedTarget = nil
+		lockedMode = false
+		updateStatus()
+	end
+	if lockTarget == plr then
+		lockTarget = nil
+		resetKinematics()
+	end
+end))
+
+--========================[ LOOP PRINCIPAL MOBILE ]========================
+local function stepCameraLock(dt)
+	if isDestroyed then
+		return
+	end
+
+	local safeDt = math.clamp(dt, 1 / 240, 0.1)
+
+	fpsAccumulator += safeDt
+	fpsFrames += 1
+	pingTimer += safeDt
+	if fpsAccumulator >= 0.35 then
+		currentFps = math.clamp(math.floor((fpsFrames / fpsAccumulator) + 0.5), 1, 999)
+		fpsAccumulator = 0
+		fpsFrames = 0
+		if showStatsHud then
+			updateStatsHudText()
+		end
+	end
+	if pingTimer >= 0.5 then
+		pingTimer = 0
+		currentPingMs = readPingMs()
+		if showStatsHud then
+			updateStatsHudText()
+		end
+	end
+
+	if fpsBoostEnabled then
+		optimizeRescanTimer += safeDt
+		if optimizeRescanTimer >= OPTIMIZE_RESCAN_INTERVAL then
+			optimizeRescanTimer = 0
+			applyOptimizations()
+		end
+	end
+
+	if not aiming then
+		if lastPredictedPos then
+			setPredictedOutput(nil, nil, nil)
+		end
+		return
+	end
+
+	if lockTarget then
+		if not isTargetAlive(lockTarget) or isExcluded(lockTarget) then
+			lockTarget = nil
+			resetKinematics()
+			if autoSwitchOnDeath then
+				local nextPlr = (lockMode == "OnlyPredict") and findAutoPredictTarget() or findClosest()
+				if nextPlr then
+					lockTarget = nextPlr
+					lastLocked = nextPlr
+				else
+					stopAiming()
+					return
+				end
+			else
+				stopAiming()
+				return
+			end
+		end
+	end
+
+	if not lockTarget then
+		lockTarget = (lockMode == "OnlyPredict") and findAutoPredictTarget() or findClosest()
+		if lockTarget then
+			lastLocked = lockTarget
+		end
+	end
+
+	if not lockTarget then
+		if lastPredictedPos then
+			setPredictedOutput(nil, nil, nil)
+		end
+		return
+	end
+
+	local currentPos, predictedPos = getPredictedTargetPosition(lockTarget, safeDt)
+	if not currentPos or not predictedPos then
+		if lastPredictedPos then
+			setPredictedOutput(nil, nil, nil)
+		end
+		return
+	end
+
+	setPredictedOutput(currentPos, predictedPos, lockTarget)
+
+	if lockMode == "CamLock" then
+		applyCameraLock(safeDt, predictedPos, true)
+	elseif lockMode == "OnlyPredict" and lastDotWorldPos then
+		applyCameraLock(safeDt, lastDotWorldPos, false)
+	end
+end
+
+local okBind = pcall(function()
+	RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, stepCameraLock)
+end)
+
+if not okBind then
+	trackConn(RunService.RenderStepped:Connect(stepCameraLock))
+end
